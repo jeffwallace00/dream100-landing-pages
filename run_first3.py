@@ -1,29 +1,34 @@
 #!/usr/bin/env python3
 """Build landing page drafts for first 3 prospects in prospects.csv.
 
-This script is an offline-friendly fallback implementation for the workflow:
-- Reads first 3 rows from prospects.csv
-- Scrapes basic public homepage metadata and style tokens
-- Generates single-file index.html for each prospect
-- Writes an updated CSV with a github_pages_url column placeholder
+Workflow:
+1) Read first 3 rows from prospects.csv
+2) Scrape basic homepage metadata and style tokens
+3) Generate single-file landing pages + research JSON
+4) Create GitHub repos, upload index.html, enable GitHub Pages
+5) Write prospects_with_pages.csv with the live pages URL
 """
 
 from __future__ import annotations
 
+import base64
 import csv
 import html
 import json
+import os
 import re
+import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Dict, List
-from urllib.error import URLError
+from typing import Dict, List, Optional
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
 INPUT_CSV = Path("prospects.csv")
 OUTPUT_ROOT = Path("generated_pages")
 OUTPUT_CSV = Path("prospects_with_pages.csv")
+GITHUB_API = "https://api.github.com"
 
 
 @dataclass
@@ -43,9 +48,7 @@ class ProspectResearch:
 def fetch_html(url: str) -> str:
     req = Request(
         url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; ProspectResearchBot/1.0)"
-        },
+        headers={"User-Agent": "Mozilla/5.0 (compatible; ProspectResearchBot/1.0)"},
     )
     with urlopen(req, timeout=20) as resp:
         raw = resp.read()
@@ -190,6 +193,81 @@ def build_html(r: ProspectResearch) -> str:
 </html>"""
 
 
+def github_request(token: str, method: str, path: str, payload: Optional[dict] = None) -> dict:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = Request(
+        f"{GITHUB_API}{path}",
+        data=data,
+        method=method,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "prospect-funnel-automation",
+            "Content-Type": "application/json",
+        },
+    )
+    with urlopen(req, timeout=30) as resp:
+        body = resp.read().decode("utf-8")
+    return json.loads(body) if body else {}
+
+
+def github_create_or_reuse_repo(token: str, owner: str, repo: str) -> None:
+    try:
+        github_request(
+            token,
+            "POST",
+            "/user/repos",
+            {"name": repo, "private": False, "auto_init": True, "description": f"Landing page funnel for {repo}"},
+        )
+    except HTTPError as e:
+        if e.code != 422:
+            raise
+
+
+def github_upload_index(token: str, owner: str, repo: str, html_content: str) -> None:
+    encoded = base64.b64encode(html_content.encode("utf-8")).decode("ascii")
+    github_request(
+        token,
+        "PUT",
+        f"/repos/{owner}/{repo}/contents/index.html",
+        {"message": "Add generated landing page", "content": encoded, "branch": "main"},
+    )
+
+
+def github_enable_pages(token: str, owner: str, repo: str) -> str:
+    try:
+        resp = github_request(
+            token,
+            "POST",
+            f"/repos/{owner}/{repo}/pages",
+            {"source": {"branch": "main", "path": "/"}},
+        )
+        return resp.get("html_url", f"https://{owner}.github.io/{repo}/")
+    except HTTPError as e:
+        if e.code == 409 or e.code == 422:
+            details = github_request(token, "GET", f"/repos/{owner}/{repo}/pages")
+            return details.get("html_url", f"https://{owner}.github.io/{repo}/")
+        raise
+
+
+def deploy_page(token: str, owner: str, repo: str, html_content: str) -> str:
+    github_create_or_reuse_repo(token, owner, repo)
+    github_upload_index(token, owner, repo, html_content)
+    pages_url = github_enable_pages(token, owner, repo)
+    # Allow GitHub Pages provisioning to settle.
+    time.sleep(1.5)
+    return pages_url
+
+
+def deploy_owner_from_token(token: str) -> str:
+    profile = github_request(token, "GET", "/user")
+    login = profile.get("login", "")
+    if not login:
+        raise RuntimeError("Unable to resolve GitHub login from token.")
+    return login
+
+
 def run() -> None:
     if not INPUT_CSV.exists():
         raise FileNotFoundError(f"Missing {INPUT_CSV}. Add it to the repo root and rerun.")
@@ -203,6 +281,9 @@ def run() -> None:
     if not first_three:
         raise RuntimeError("prospects.csv has no data rows")
 
+    github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    owner = deploy_owner_from_token(github_token) if github_token else ""
+
     out_rows = []
     for row in first_three:
         name = (row.get("name") or row.get("Name") or "").strip()
@@ -215,12 +296,19 @@ def run() -> None:
         prospect_dir = OUTPUT_ROOT / slug
         prospect_dir.mkdir(parents=True, exist_ok=True)
 
-        (prospect_dir / "research.json").write_text(
-            json.dumps(asdict(research), indent=2), encoding="utf-8"
-        )
-        (prospect_dir / "index.html").write_text(build_html(research), encoding="utf-8")
+        html_output = build_html(research)
+        (prospect_dir / "research.json").write_text(json.dumps(asdict(research), indent=2), encoding="utf-8")
+        (prospect_dir / "index.html").write_text(html_output, encoding="utf-8")
 
-        row["github_pages_url"] = f"PENDING_DEPLOYMENT/{slug}-funnel"
+        repo_name = f"{slug}-funnel"
+        if github_token:
+            try:
+                row["github_pages_url"] = deploy_page(github_token, owner, repo_name, html_output)
+            except Exception:
+                row["github_pages_url"] = f"DEPLOY_FAILED/{repo_name}"
+        else:
+            row["github_pages_url"] = f"PENDING_DEPLOYMENT/{repo_name}"
+
         out_rows.append(row)
 
     fieldnames = list(out_rows[0].keys()) if out_rows else ["name", "website", "github_pages_url"]
@@ -230,6 +318,10 @@ def run() -> None:
         writer.writerows(out_rows)
 
     print(f"Generated {len(out_rows)} pages under {OUTPUT_ROOT}")
+    if github_token:
+        print("GitHub deployment attempted for all generated pages.")
+    else:
+        print("GITHUB_TOKEN not set. Wrote placeholder deployment URLs.")
 
 
 if __name__ == "__main__":

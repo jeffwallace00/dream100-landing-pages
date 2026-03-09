@@ -1,10 +1,12 @@
 # Prospect Funnel Builder (First 3 Rows)
 
-This repository now includes `run_first3.py`, which processes only the first three prospects from `prospects.csv` and generates:
+`run_first3.py` processes only the first three prospects from `prospects.csv` and generates:
 
-- `generated_pages/<prospect-slug>/index.html` (single-file landing page draft)
-- `generated_pages/<prospect-slug>/research.json` (scraped intelligence summary)
-- `prospects_with_pages.csv` (copied first-3 rows with `github_pages_url` placeholder)
+- `generated_pages/<prospect-slug>/index.html`
+- `generated_pages/<prospect-slug>/research.json`
+- `prospects_with_pages.csv` with `github_pages_url`
+
+It now also deploys each generated page to GitHub Pages automatically when `GITHUB_TOKEN` is set.
 
 ## Run
 
@@ -12,16 +14,27 @@ This repository now includes `run_first3.py`, which processes only the first thr
 python3 run_first3.py
 ```
 
-## Expected CSV headers
-
-Use at least these columns:
+## Required CSV headers
 
 - `name`
 - `website`
 
-Alternative header aliases supported: `Name`, `Website`, `url`.
+Supported aliases: `Name`, `Website`, `url`.
 
-## Notes
+## GitHub deployment
 
-- The script performs homepage scraping only (best effort) and infers voice/offer/audience from visible copy.
-- GitHub repo creation and GitHub Pages deployment are marked as placeholders (`PENDING_DEPLOYMENT/...`) and should be completed in an authenticated environment.
+Set a token with permissions to create repositories and manage pages:
+
+```bash
+export GITHUB_TOKEN=your_token_here
+python3 run_first3.py
+```
+
+For each of the first three prospects, the script will:
+
+1. Create or reuse a repository named `<prospect-slug>-funnel`
+2. Upload generated `index.html`
+3. Enable GitHub Pages from `main` branch root
+4. Write the resulting GitHub Pages URL to `prospects_with_pages.csv`
+
+If `GITHUB_TOKEN` is missing, `github_pages_url` will contain `PENDING_DEPLOYMENT/...` placeholders.
